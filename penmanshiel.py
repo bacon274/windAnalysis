@@ -8,11 +8,32 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from dotenv import dotenv_values
 
 DATA_DIR = Path(__file__).resolve().parent / "data" / "Penmanshiel"
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+SPLIT_NAMES = ("reference", "training", "test")
 RATED_POWER = 2050.0
 COMMERCIAL_OPERATION = pd.Timestamp("2016-09-01")
 SLOT = pd.Timedelta(minutes=10)
+
+
+def load_split(path=ENV_FILE) -> dict:
+    """Time split {name: (start, end)} as "YYYY-MM-DD" strings (start inclusive, end exclusive), read from
+    PENMANSHIEL_<NAME>_START / _END in the repo's .env file."""
+    env = dotenv_values(path)
+    keys = [f"PENMANSHIEL_{n.upper()}_{b}" for n in SPLIT_NAMES for b in ("START", "END")]
+    missing = [k for k in keys if not env.get(k)]
+    if missing:
+        raise KeyError(f"{path} is missing {', '.join(missing)}")
+    split = {n: (env[f"PENMANSHIEL_{n.upper()}_START"], env[f"PENMANSHIEL_{n.upper()}_END"]) for n in SPLIT_NAMES}
+    for n, (a, b) in split.items():
+        if pd.Timestamp(a) >= pd.Timestamp(b):
+            raise ValueError(f"{n}: start {a} is not before end {b}")
+    return split
+
+
+SPLIT = load_split()
 
 # Plain-English labels for the signals used in the analysis.
 SIGNAL_LABELS = {
@@ -99,9 +120,9 @@ BENIGN_WARNING_CODES = {5000, 7324, 8400, 7057, 4607, 716, 717, 718}
 STOP_GROUPS = {
     "Turbine fault": ["Generator and Converter errors (20)", "Pitch errors (18)", "Mechanical error (23)",
                       "Electrical error (24)", "Sensor error (21)", "Temperature error (22)",
-                      "Controller error of the WP3100 (16)", "Repeated error  (25)", "Safety chain (13)",
-                      "Safety stop of WEC (15)", "Emergency stop switch (Converter) (12)",
-                      "Emergency stop switch (Nacelle) (11)", "WEC Shutdown (1)", "Overspeed (14)"],
+                      "Controller error of the WP3100 (16)", "Repeated error  (25)"],
+    "Other Stops":   ["Safety chain (13)", "Safety stop of WEC (15)", "Emergency stop switch (Converter) (12)",
+                          "Emergency stop switch (Nacelle) (11)", "WEC Shutdown (1)", "Overspeed (14)"],
     "Manual / service": ["Manual stop (service)  (9)"],
     "Remote / park stop": ["Remote stop (30)"],
     "Grid": ["External stop (grid) (4)"],
@@ -183,6 +204,54 @@ def _mark_intervals(times: np.ndarray, starts: np.ndarray, ends: np.ndarray) -> 
     np.add.at(diff, i0[keep], 1)
     np.add.at(diff, i1[keep], -1)
     return np.cumsum(diff[:-1]) > 0
+
+
+def iec_state(scada: pd.DataFrame, status: pd.DataFrame) -> pd.Series:
+    """IEC category in force at the start of each 10-minute slot: that of the last status entry with a category
+    starting at or before it (non-Full-Performance wins ties). NaN before a turbine's first entry. `scada` needs
+    turbine_id and time_stamp."""
+    log = status[status["iec_category"].notna()]
+    out = np.full(len(scada), None, dtype=object)
+    for t, rows in scada.groupby("turbine_id", sort=False).indices.items():
+        ev = log[log["turbine_id"] == t].assign(fp=lambda d: d["iec_category"] == "Full Performance")
+        ev = ev.sort_values(["timestamp_start", "fp"], ascending=[True, False], kind="stable")
+        if not len(ev):
+            continue
+        i = np.searchsorted(ev["timestamp_start"].to_numpy(), scada["time_stamp"].to_numpy()[rows], side="right") - 1
+        cats = ev["iec_category"].astype(str).to_numpy()[np.maximum(i, 0)]
+        out[rows] = np.where(i >= 0, cats, None)
+    return pd.Series(out, index=scada.index, name="iec_state")
+
+
+def full_performance_mask(scada: pd.DataFrame, status: pd.DataFrame) -> pd.Series:
+    """True for 10-minute slots [t, t+10 min) the status log puts entirely in IEC "Full Performance".
+
+    The IEC category is treated as a state: every status entry with a category sets the turbine's state from its
+    start time until the next such entry (from 2018 most entries, e.g. "Mains operation", are instants without
+    an end time). A slot qualifies when
+      - the state at its start is Full Performance,
+      - no entry of another category starts inside it, and
+      - no timed entry of another category (a stop, derate, low-wind spell, ...) overlaps it.
+    Entries without an IEC category (most warnings) are ignored. At equal start times a non-Full-Performance
+    entry wins. `scada` needs turbine_id and time_stamp.
+    """
+    log = status[status["iec_category"].notna()]
+    out = np.zeros(len(scada), dtype=bool)
+    slot = SLOT.to_timedelta64()
+    for t, rows in scada.groupby("turbine_id", sort=False).indices.items():
+        times = scada["time_stamp"].to_numpy()[rows]
+        ev = log[log["turbine_id"] == t].assign(fp=lambda d: d["iec_category"] == "Full Performance")
+        ev = ev.sort_values(["timestamp_start", "fp"], ascending=[True, False], kind="stable")
+        starts, fp = ev["timestamp_start"].to_numpy(), ev["fp"].to_numpy()
+        i = np.searchsorted(starts, times, side="right") - 1          # last entry starting at/before t
+        state_fp = (i >= 0) & fp[np.maximum(i, 0)] if len(starts) else np.zeros(len(times), bool)
+        other_starts = starts[~fp]
+        changes = (np.searchsorted(other_starts, times + slot, side="left")
+                   - np.searchsorted(other_starts, times, side="right")) > 0
+        timed = ev[~ev["fp"] & ev["timestamp_end"].notna()]
+        overlap = _mark_intervals(times, timed["timestamp_start"].to_numpy(), timed["timestamp_end"].to_numpy())
+        out[rows] = state_fp & ~changes & ~overlap
+    return pd.Series(out, index=scada.index, name="full_performance")
 
 
 def status_flags(scada: pd.DataFrame, status: pd.DataFrame, rules=None, post_event: pd.Timedelta = None,

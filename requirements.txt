@@ -16,3 +16,5 @@ networkx
 igraph
 leidenalg
 openpyxl
+changepoint-online
+python-dotenv
