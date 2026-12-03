@@ -4,11 +4,14 @@
   thresholds.
 - persistence: alarm only after N consecutive exceedances.
 - cusum, page_hinkley: sequential change detectors on a (standardised) series.
+- simulate_ar1, focus_thresholds, focus_with_restarts: Gaussian FOCuS (changepoint-online) with thresholds
+  calibrated on simulated in-control AR(1) data, restarted after each alarm.
 - classify_change: label an offline change point as a step or a ramp.
 """
 
 import numpy as np
 import pandas as pd
+from scipy.signal import lfilter
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
@@ -145,3 +148,51 @@ def classify_change(y, cp, window):
     if rss_step <= rss_ramp:
         return "step", seg[after].mean() - seg[before].mean()
     return "ramp", coef[1] * (idx.max() - cp)
+
+
+def simulate_ar1(rho, n, rng):
+    """AR(1) series with unit marginal variance and lag-1 autocorrelation rho: an in-control stand-in for a
+    standardised, autocorrelated series."""
+    e = rng.standard_normal(n) * np.sqrt(1 - rho ** 2)
+    e[0] = rng.standard_normal()
+    return lfilter([1.0], [1.0, -rho], e)
+
+
+def _max_focus_stat(z, known, side):
+    from changepoint_online import Focus, Gaussian
+    det = Focus(Gaussian(loc=0.0) if known else Gaussian(), side=side)
+    best = 0.0
+    for v in z:
+        det.update(v)
+        best = max(best, det.statistic())
+    return best
+
+
+def focus_thresholds(rho, n, fa_prob=0.05, n_sim=200, side="both", seed=0):
+    """Gaussian FOCuS thresholds such that n in-control AR(1) observations (unit variance, autocorrelation rho)
+    raise any alarm with probability fa_prob. Returns {"known": ..., "unknown": ...}: for the pre-change mean
+    known (0) and estimated from the data (used after a restart)."""
+    rng = np.random.default_rng(seed)
+    sims = [simulate_ar1(rho, n, rng) for _ in range(n_sim)]
+    return {k: float(np.quantile([_max_focus_stat(z, k == "known", side) for z in sims], 1 - fa_prob))
+            for k in ("known", "unknown")}
+
+
+def focus_with_restarts(z, thr, side="both"):
+    """Gaussian FOCuS over a standardised series z (no NaNs), restarting after each alarm. The first detector
+    assumes the pre-change mean is 0 (thr["known"]); after an alarm a fresh detector starts at the next
+    observation with the mean estimated from the new segment (thr["unknown"]).
+
+    Returns (statistic / threshold per observation, list of (estimated change index, alarm index))."""
+    from changepoint_online import Focus, Gaussian
+    z = np.asarray(z, dtype=float)
+    ratio, alarms, start, first = np.full(len(z), np.nan), [], 0, True
+    det = Focus(Gaussian(loc=0.0), side=side)
+    for i, v in enumerate(z):
+        det.update(v)
+        ratio[i] = det.statistic() / thr["known" if first else "unknown"]
+        if ratio[i] >= 1:
+            alarms.append((start + det.changepoint()["changepoint"], i))
+            start, first = i + 1, False
+            det = Focus(Gaussian(), side=side)
+    return ratio, alarms
